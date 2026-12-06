@@ -19,34 +19,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install curl_cffi
 
-      # ===== 启动 GOST（仅在配置了 ORIHOST_GOST_PROXY 时启用）=====
-      - name: 🛡️ 启动 GOST
+      # ===== 安装 sing-box =====
+      - name: 📦 安装 sing-box
         env:
-          ORIHOST_GOST_PROXY: ${{ secrets.ORIHOST_GOST_PROXY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$ORIHOST_GOST_PROXY" ]; then
-            echo "ℹ️ 未配置 ORIHOST_GOST_PROXY，将使用直连模式"
-            exit 0
-          fi
-
-          VERSION=$(curl -s https://api.github.com/repos/ginuerzh/gost/releases/latest | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
-          wget -q "https://github.com/ginuerzh/gost/releases/download/v${VERSION}/gost_${VERSION}_linux_amd64.tar.gz"
-          tar -xzf "gost_${VERSION}_linux_amd64.tar.gz"
-          chmod +x gost
-
-          nohup ./gost -L http://:8080 -F "$ORIHOST_GOST_PROXY" > gost.log 2>&1 &
-          sleep 3
-
-          echo "🌐 当前代理IP（测试本地转发）："
-          curl -s -x http://127.0.0.1:8080 https://api.ipify.org | sed 's/\([0-9]*\.[0-9]*\.\)[0-9]*\.[0-9]*/\1**.**/g'
-          echo ""
-
-          # 仅在代理启动后写入环境变量供下一步使用
-          echo "LOCAL_GOST_PROXY=http://127.0.0.1:8080" >> $GITHUB_ENV
+          VERSION=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -Po '"tag_name": "v\K[^"]*')
+          echo "Installing sing-box v${VERSION}..."
+          curl -fsSL -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
+          tar -xzf sing-box.tar.gz
+          sudo mv "sing-box-${VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          rm -rf sing-box.tar.gz "sing-box-${VERSION}-linux-amd64"
+          sing-box version
 
       - name: 🚀 执行续期
         env:
           ORI_COOKIE: ${{ secrets.ORI_COOKIE }}
           TG_BOT: ${{ secrets.TG_BOT }}
-          ORIHOST_GOST_PROXY: ${{ env.LOCAL_GOST_PROXY }}
+          HY2_URI: ${{ secrets.HY2_URI }}
         run: python main.py
