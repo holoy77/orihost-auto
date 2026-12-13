@@ -261,10 +261,10 @@ def get_modal_state(sb) -> dict:
         const bodyText = (document.body.innerText || '').toLowerCase();
         const hasModal = bodyText.includes('renew your server');
         const thanks = bodyText.includes('thanks for reading');
-        const buttons = Array.from(document.querySelectorAll('button, a')).filter(b => b.offsetParent !== null);
+        const buttons = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null);
         const readBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('read article'));
         const claimBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('claim renewal'));
-        const waitBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('wait'));
+        const waitBtn = buttons.find(b => /^wait\\b/i.test((b.innerText || '').trim()));
         const hasTurnstile = !!document.querySelector('input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]');
         const tsInput = document.querySelector('input[name="cf-turnstile-response"]');
         const tsToken = tsInput ? tsInput.value : '';
@@ -282,8 +282,36 @@ def get_modal_state(sb) -> dict:
     )
 
 
+def get_turnstile_checkbox_coords(sb) -> dict | None:
+    return sb.execute_script(
+        """
+        let el = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+        if (!el) {
+            const inp = document.querySelector('input[name="cf-turnstile-response"]');
+            if (inp) {
+                el = inp.parentElement;
+                for (let i = 0; i < 5 && el; i++) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 200 && r.height >= 50) break;
+                    el = el.parentElement;
+                }
+            }
+        }
+        if (!el) return null;
+        el.scrollIntoView({block: 'center'});
+        const r = el.getBoundingClientRect();
+        if (r.width < 100 || r.height < 40) return null;
+        const borderX = Math.max(0, (window.outerWidth - window.innerWidth) / 2);
+        const topChromeY = Math.max(0, window.outerHeight - window.innerHeight);
+        const x = Math.round(window.screenX + borderX + r.left + 28);
+        const y = Math.round(window.screenY + topChromeY + r.top + r.height / 2);
+        return {x, y, left: Math.round(r.left), top: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)};
+        """
+    )
+
+
 def solve_turnstile_in_modal(sb) -> bool:
-    print("🛡️ 检测 Cloudflare Turnstile 验证...")
+    print("🛡️ 等待 Cloudflare Turnstile 加载...")
     for sec in range(10):
         st = get_modal_state(sb)
         if st["tsPassed"] or (st["claimFound"] and not st["claimDisabled"]):
@@ -293,25 +321,31 @@ def solve_turnstile_in_modal(sb) -> bool:
             break
         time.sleep(1)
 
-    print("🖱️ 尝试点击 Turnstile 验证框...")
-    try:
-        sb.uc_gui_click_captcha()
-    except Exception as e:
-        print(f"⚠️ uc_gui_click_captcha 异常: {e}")
-
-    for sec in range(20):
-        st = get_modal_state(sb)
-        if st["tsPassed"] or (st["claimFound"] and not st["claimDisabled"]):
-            print("✅ Turnstile 验证通过")
-            return True
-        if sec == 8:
+    for attempt in range(1, 4):
+        coords = get_turnstile_checkbox_coords(sb)
+        if coords:
+            cx = coords["x"] + (attempt - 1) * 4
+            cy = coords["y"]
+            print(f"🖱️ 第 {attempt} 次坐标点击 Turnstile ({cx}, {cy}) [box: {coords['w']}x{coords['h']}]")
+            try:
+                sb.uc_gui_click_x_y(cx, cy)
+            except Exception as e:
+                print(f"⚠️ uc_gui_click_x_y 异常: {e}")
+        else:
+            print(f"🖱️ 第 {attempt} 次使用默认方式点击 Turnstile...")
             try:
                 sb.uc_gui_click_captcha()
-            except Exception:
-                pass
-        time.sleep(1)
+            except Exception as e:
+                print(f"⚠️ uc_gui_click_captcha 异常: {e}")
 
-    print("⚠️ Turnstile 未在预期时间内通过，仍尝试点击领取")
+        for _ in range(10):
+            st = get_modal_state(sb)
+            if st["tsPassed"] or (st["claimFound"] and not st["claimDisabled"]):
+                print("✅ Turnstile 验证通过")
+                return True
+            time.sleep(1)
+
+    print("⚠️ Turnstile 多次点击后仍未通过")
     return False
 
 
@@ -360,7 +394,7 @@ def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, i
             countdown_done = True
             break
         if sec % 5 == 0:
-            print(f"⏳ 等待倒计时: {st['waitText'] or '加载中...'}")
+            print(f"⏳ 等待倒计时: {st['waitText'] or '倒计时中...'}")
         time.sleep(1)
 
     if not countdown_done:
@@ -384,7 +418,7 @@ def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, i
 
     if not claimed:
         sb.save_screenshot("debug_claim_disabled.png")
-        print("❌ 未能点击 Claim renewal 按钮（可能 Turnstile 未通过）")
+        print("❌ 未能点击 Claim renewal 按钮（Turnstile 未通过）")
         close_extra_tabs(sb, main_win)
         return False, before_renewal
 
@@ -427,6 +461,9 @@ def main():
             print("⚠️ 获取IP失败:", e)
 
         with SB(uc=True, xvfb=True, proxy=sb_proxy) as sb:
+            sb.set_window_position(0, 0)
+            sb.set_window_size(1280, 900)
+
             sb.uc_open_with_reconnect(f"{PANEL_URL}/auth/login", 4)
             time.sleep(2)
 
