@@ -2,7 +2,7 @@ name: Orihost-Renew
 
 on:
   schedule:
-    - cron: "23 4 * * *"
+    - cron: "37 3 */3 * *"
   workflow_dispatch:
 
 jobs:
