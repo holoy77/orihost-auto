@@ -232,87 +232,85 @@ def close_extra_tabs(sb, main_win: str):
     sb.driver.switch_to.window(main_win)
 
 
-def check_turnstile(sb):
-    has_widget = sb.execute_script(
-        "return !!document.querySelector('input[name=\"cf-turnstile-response\"], iframe[src*=\"challenges.cloudflare.com\"]');"
+def click_visible_button_by_text(sb, target_text: str) -> bool:
+    xpath = (
+        "//button[contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+        f"'{target_text.lower()}')]"
     )
-    if not has_widget:
-        return
+    elements = sb.find_elements("xpath", xpath)
+    for el in elements:
+        try:
+            if not el.is_displayed():
+                continue
+            sb.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+            time.sleep(0.3)
+            try:
+                el.click()
+            except Exception:
+                sb.execute_script("arguments[0].click();", el)
+            return True
+        except Exception:
+            continue
+    return False
 
-    for _ in range(5):
-        token = sb.execute_script(
-            "const el = document.querySelector('input[name=\"cf-turnstile-response\"]'); return el ? el.value : '';"
-        )
-        if token:
+
+def get_modal_state(sb) -> dict:
+    return sb.execute_script(
+        """
+        const bodyText = (document.body.innerText || '').toLowerCase();
+        const hasModal = bodyText.includes('renew your server');
+        const thanks = bodyText.includes('thanks for reading');
+        const buttons = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null);
+        const claimBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('claim renewal'));
+        const waitBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('wait'));
+        const hasTurnstile = !!document.querySelector('input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]');
+        const tsInput = document.querySelector('input[name="cf-turnstile-response"]');
+        const tsToken = tsInput ? tsInput.value : '';
+        return {
+            hasModal,
+            thanks,
+            hasTurnstile,
+            tsPassed: !!(tsToken && tsToken.length > 0),
+            waitText: waitBtn ? waitBtn.innerText.trim() : '',
+            claimFound: !!claimBtn,
+            claimDisabled: claimBtn ? !!(claimBtn.disabled || claimBtn.getAttribute('aria-disabled') === 'true') : true
+        };
+        """
+    )
+
+
+def solve_turnstile_in_modal(sb) -> bool:
+    print("🛡️ 检测 Cloudflare Turnstile 验证...")
+    for sec in range(10):
+        st = get_modal_state(sb)
+        if st["tsPassed"] or (st["claimFound"] and not st["claimDisabled"]):
             print("✅ Turnstile 自动通过")
-            return
+            return True
+        if st["hasTurnstile"] and sec >= 3:
+            break
         time.sleep(1)
 
     print("🖱️ 尝试点击 Turnstile 验证框...")
     try:
         sb.uc_gui_click_captcha()
     except Exception as e:
-        print(f"⚠️ 点击 Turnstile 异常: {e}")
+        print(f"⚠️ uc_gui_click_captcha 异常: {e}")
 
-    for _ in range(10):
-        token = sb.execute_script(
-            "const el = document.querySelector('input[name=\"cf-turnstile-response\"]'); return el ? el.value : '';"
-        )
-        if token:
+    for sec in range(20):
+        st = get_modal_state(sb)
+        if st["tsPassed"] or (st["claimFound"] and not st["claimDisabled"]):
             print("✅ Turnstile 验证通过")
-            return
+            return True
+        if sec == 8:
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception:
+                pass
         time.sleep(1)
 
-    print("⚠️ 未检测到 Turnstile token，继续尝试提交")
-
-
-def click_renew_button(sb) -> bool:
-    return sb.execute_script(
-        """
-        const btn = Array.from(document.querySelectorAll('button')).find(
-            b => (b.innerText || '').trim().toLowerCase().includes('renew server')
-        );
-        if (!btn) return false;
-        btn.scrollIntoView({block: 'center'});
-        btn.click();
-        return true;
-        """
-    )
-
-
-def get_modal_action_state(sb) -> dict:
-    return sb.execute_script(
-        """
-        const buttons = Array.from(document.querySelectorAll('button'));
-        const btn = buttons.find(b => {
-            const txt = (b.innerText || '').trim().toLowerCase();
-            if (!txt || txt === 'cancel' || txt.includes('upgrade') || txt.includes('renew server')) return false;
-            return txt.includes('wait') || txt.includes('claim') || txt.includes('renew');
-        });
-        if (!btn) return {found: false};
-        return {
-            found: true,
-            text: (btn.innerText || '').trim(),
-            disabled: !!(btn.disabled || btn.getAttribute('aria-disabled') === 'true')
-        };
-        """
-    )
-
-
-def click_modal_claim_button(sb) -> bool:
-    return sb.execute_script(
-        """
-        const buttons = Array.from(document.querySelectorAll('button'));
-        const btn = buttons.find(b => {
-            const txt = (b.innerText || '').trim().toLowerCase();
-            if (!txt || txt === 'cancel' || txt.includes('upgrade') || txt.includes('renew server') || txt.includes('wait')) return false;
-            return txt.includes('claim') || txt.includes('renew');
-        });
-        if (!btn || btn.disabled) return false;
-        btn.click();
-        return true;
-        """
-    )
+    print("⚠️ Turnstile 未在预期时间内通过，仍尝试点击领取")
+    return False
 
 
 def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, int]:
@@ -322,47 +320,62 @@ def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, i
         time.sleep(cd + 2)
 
     main_win = sb.driver.current_window_handle
-    if not click_renew_button(sb):
-        sb.save_screenshot("debug_no_btn.png")
-        print("❌ 未找到 Renew server 按钮")
+
+    modal_opened = False
+    for attempt in range(1, 4):
+        if click_visible_button_by_text(sb, "renew server"):
+            print(f"🖱️ 已点击 Renew server (第 {attempt} 次)")
+            time.sleep(2.5)
+            if len(sb.driver.window_handles) > 1:
+                sb.driver.switch_to.window(main_win)
+                print("📑 广告标签页已打开，切回主页面")
+            if get_modal_state(sb)["hasModal"]:
+                modal_opened = True
+                break
+        time.sleep(1.5)
+
+    if not modal_opened:
+        sb.save_screenshot("debug_no_modal.png")
+        print("❌ 未检测到 Renew your server 弹窗")
+        close_extra_tabs(sb, main_win)
         return False, before_renewal
 
-    print("🖱️ 已点击 Renew server")
-    time.sleep(2)
-
-    if len(sb.driver.window_handles) > 1:
-        sb.driver.switch_to.window(main_win)
-        print("📑 广告标签页已打开，切回主页面等待倒计时")
-
-    ready = False
-    for sec in range(40):
-        state = get_modal_action_state(sb)
-        if state.get("found"):
-            txt = state.get("text", "")
-            if not state.get("disabled") and "wait" not in txt.lower():
-                print(f"✅ 倒计时结束，按钮状态: {txt}")
-                ready = True
-                break
-            if sec % 5 == 0:
-                print(f"⏳ 等待中: {txt}")
+    countdown_done = False
+    for sec in range(45):
+        st = get_modal_state(sb)
+        if st["thanks"] or st["claimFound"] or st["hasTurnstile"]:
+            print(f"✅ 广告倒计时结束 (耗时 {sec}s)")
+            countdown_done = True
+            break
+        if sec % 5 == 0:
+            print(f"⏳ 等待倒计时: {st['waitText'] or '加载中...'}")
         time.sleep(1)
 
-    if not ready:
-        sb.save_screenshot("debug_timeout.png")
-        print("❌ 等待倒计时超时")
+    if not countdown_done:
+        sb.save_screenshot("debug_countdown_timeout.png")
+        print("❌ 广告倒计时超时")
         close_extra_tabs(sb, main_win)
         return False, before_renewal
 
-    check_turnstile(sb)
+    solve_turnstile_in_modal(sb)
     time.sleep(1)
 
-    if not click_modal_claim_button(sb):
-        sb.save_screenshot("debug_claim_fail.png")
-        print("❌ 点击领取按钮失败")
+    claimed = False
+    for _ in range(10):
+        st = get_modal_state(sb)
+        if st["claimFound"] and not st["claimDisabled"]:
+            if click_visible_button_by_text(sb, "claim renewal"):
+                print("🖱️ 已点击 Claim renewal")
+                claimed = True
+                break
+        time.sleep(1)
+
+    if not claimed:
+        sb.save_screenshot("debug_claim_disabled.png")
+        print("❌ 未能点击 Claim renewal 按钮（可能 Turnstile 未通过）")
         close_extra_tabs(sb, main_win)
         return False, before_renewal
 
-    print("🖱️ 已点击领取按钮，等待结果...")
     time.sleep(5)
     close_extra_tabs(sb, main_win)
 
@@ -372,7 +385,7 @@ def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, i
         return True, after_renewal
 
     sb.save_screenshot("debug_after_claim.png")
-    print(f"⚠️ 领取后天数未增加 (仍为 {after_renewal} 天)")
+    print(f"⚠️ 点击后天数未增加 (仍为 {after_renewal} 天)")
     return False, after_renewal
 
 
