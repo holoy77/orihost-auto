@@ -18,6 +18,7 @@ from curl_cffi import requests
 PANEL_URL = "https://panel.orihost.com"
 SERVER_ID = "52ae35e7"
 RENEWAL_MAX = 21
+MIN_WAIT_SECONDS = 25
 
 REMEMBER_COOKIE_NAME = "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d"
 REMEMBER_TOKEN = os.environ.get("ORI_COOKIE", "").strip()
@@ -309,7 +310,7 @@ def visit_ad(s, url, wait):
     except Exception:
         pass
 
-    t = wait + random.randint(2, 5)
+    t = max(MIN_WAIT_SECONDS, wait + random.randint(2, 5))
     print(f"⏳ 停留 {t}s")
     time.sleep(t)
 
@@ -332,10 +333,10 @@ def do_renew(s, h, server_uuid):
         wait = data.get("dwell_seconds", 15)
 
         if not ad_url:
-            print("⚠️ 无广告")
+            print(f"⚠️ 无广告: {data}")
             return False
 
-        print("🌐 广告已获取")
+        print(f"🌐 广告已获取 (dwell={wait}s, keys={list(data.keys())})")
         visit_ad(s, ad_url, wait)
 
         for _ in range(3):
@@ -344,7 +345,8 @@ def do_renew(s, h, server_uuid):
                 print("✅ 成功")
                 return True
 
-            print(f"⚠️ claim返回 HTTP {r2.status_code}，尝试刷新 XSRF...")
+            snippet = r2.text[:300].replace("\n", " ")
+            print(f"⚠️ claim返回 HTTP {r2.status_code}: {snippet}")
             new_xsrf = refresh_xsrf(s)
             if new_xsrf:
                 h["X-XSRF-TOKEN"] = new_xsrf
