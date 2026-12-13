@@ -234,7 +234,7 @@ def close_extra_tabs(sb, main_win: str):
 
 def click_visible_button_by_text(sb, target_text: str) -> bool:
     xpath = (
-        "//button[contains(translate(normalize-space(.), "
+        "//*[self::button or self::a][contains(translate(normalize-space(.), "
         "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
         f"'{target_text.lower()}')]"
     )
@@ -261,7 +261,8 @@ def get_modal_state(sb) -> dict:
         const bodyText = (document.body.innerText || '').toLowerCase();
         const hasModal = bodyText.includes('renew your server');
         const thanks = bodyText.includes('thanks for reading');
-        const buttons = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null);
+        const buttons = Array.from(document.querySelectorAll('button, a')).filter(b => b.offsetParent !== null);
+        const readBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('read article'));
         const claimBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('claim renewal'));
         const waitBtn = buttons.find(b => (b.innerText || '').trim().toLowerCase().includes('wait'));
         const hasTurnstile = !!document.querySelector('input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]');
@@ -270,6 +271,7 @@ def get_modal_state(sb) -> dict:
         return {
             hasModal,
             thanks,
+            readFound: !!readBtn,
             hasTurnstile,
             tsPassed: !!(tsToken && tsToken.length > 0),
             waitText: waitBtn ? waitBtn.innerText.trim() : '',
@@ -325,10 +327,7 @@ def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, i
     for attempt in range(1, 4):
         if click_visible_button_by_text(sb, "renew server"):
             print(f"🖱️ 已点击 Renew server (第 {attempt} 次)")
-            time.sleep(2.5)
-            if len(sb.driver.window_handles) > 1:
-                sb.driver.switch_to.window(main_win)
-                print("📑 广告标签页已打开，切回主页面")
+            time.sleep(2)
             if get_modal_state(sb)["hasModal"]:
                 modal_opened = True
                 break
@@ -339,6 +338,19 @@ def do_browser_renew(sb, server_uuid: str, before_renewal: int) -> tuple[bool, i
         print("❌ 未检测到 Renew your server 弹窗")
         close_extra_tabs(sb, main_win)
         return False, before_renewal
+
+    if get_modal_state(sb)["readFound"]:
+        if click_visible_button_by_text(sb, "read article"):
+            print("🖱️ 已点击 Read article，等待广告标签页打开...")
+            time.sleep(3)
+            if len(sb.driver.window_handles) > 1:
+                sb.driver.switch_to.window(main_win)
+                print("📑 广告标签页已打开（保持后台打开），切回主页面等待倒计时")
+        else:
+            sb.save_screenshot("debug_read_fail.png")
+            print("❌ 点击 Read article 失败")
+            close_extra_tabs(sb, main_win)
+            return False, before_renewal
 
     countdown_done = False
     for sec in range(45):
