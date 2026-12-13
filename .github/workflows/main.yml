@@ -2,40 +2,43 @@ name: Orihost-Renew
 
 on:
   schedule:
-    - cron: '17 19 */12 * *'
+    - cron: "23 4 * * *"
   workflow_dispatch:
 
 jobs:
   renew:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
 
     steps:
       - name: 📥 拉取当前仓库代码
         uses: actions/checkout@v4
 
       - name: 🐍 设置 Python 并安装依赖
-        run: |
-          python -m pip install --upgrade pip
-          pip install curl_cffi
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-      # ===== 安装 sing-box =====
-      - name: 📦 安装 sing-box
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: 📦 安装系统依赖与 Python 包
         run: |
-          VERSION=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -Po '"tag_name": "v\K[^"]*')
-          echo "Installing sing-box v${VERSION}..."
-          curl -fsSL -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
-          tar -xzf sing-box.tar.gz
-          sudo mv "sing-box-${VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
-          sudo chmod +x /usr/local/bin/sing-box
-          rm -rf sing-box.tar.gz "sing-box-${VERSION}-linux-amd64"
-          sing-box version
+          sudo apt-get update -y
+          sudo apt-get install -y xvfb
+          pip install --no-cache-dir seleniumbase requests
+
+      - name: 🌐 安装 sing-box
+        run: |
+          curl -fsSL https://sing-box.app/install.sh | sh
 
       - name: 🚀 执行续期
         env:
           ORI_COOKIE: ${{ secrets.ORI_COOKIE }}
-          TG_BOT: ${{ secrets.TG_BOT }}
           HY2_URI: ${{ secrets.HY2_URI }}
+          TG_BOT: ${{ secrets.TG_BOT }}
         run: python main.py
+
+      - name: 📸 上传调试截图（仅失败时）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots
+          path: debug_*.png
+          if-no-files-found: ignore
