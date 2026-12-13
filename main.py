@@ -16,8 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from curl_cffi import requests
 
 PANEL_URL = "https://panel.orihost.com"
-SERVER_ID = "670475f5"
-SERVER_UUID = "670475f5-1206-48d3-b4ab-e86d75f5a3fd"
+SERVER_ID = "52ae35e7"
 RENEWAL_MAX = 21
 
 REMEMBER_COOKIE_NAME = "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d"
@@ -278,8 +277,11 @@ def get_info(s, h):
         raise Exception(f"❌ 获取信息失败 (HTTP {r.status_code}): {snippet}")
 
     data = r.json()["attributes"]
-    renewal = data.get("renewal", 0)
+    server_uuid = data.get("uuid")
+    if not server_uuid:
+        raise Exception("❌ 未能从接口响应中解析出服务器 UUID")
 
+    renewal = data.get("renewal", 0)
     expires = data.get("expires_at")
     if expires:
         exp = datetime.fromisoformat(expires.replace("Z", "+00:00"))
@@ -288,12 +290,12 @@ def get_info(s, h):
     else:
         days = None
 
-    return renewal, days
+    return renewal, days, server_uuid
 
 
-def check_cooldown(s, h):
+def check_cooldown(s, h, server_uuid):
     try:
-        r = s.get(f"{PANEL_URL}/api/client/servers/{SERVER_UUID}/renew/cooldown", headers=h, timeout=10)
+        r = s.get(f"{PANEL_URL}/api/client/servers/{server_uuid}/renew/cooldown", headers=h, timeout=10)
         if r.ok:
             return r.json().get("seconds", 0)
     except Exception:
@@ -312,15 +314,15 @@ def visit_ad(s, url, wait):
     time.sleep(t)
 
 
-def do_renew(s, h):
+def do_renew(s, h, server_uuid):
     try:
-        cd = check_cooldown(s, h)
+        cd = check_cooldown(s, h, server_uuid)
         if cd > 0:
             print(f"⏳ 冷却中: {cd}s")
             time.sleep(cd)
             return False
 
-        r = s.post(f"{PANEL_URL}/api/client/servers/{SERVER_UUID}/renew/begin", headers=h, timeout=20)
+        r = s.post(f"{PANEL_URL}/api/client/servers/{server_uuid}/renew/begin", headers=h, timeout=20)
         if not r.ok:
             print(f"❌ begin失败 (HTTP {r.status_code}): {r.text[:200]}")
             return False
@@ -389,8 +391,8 @@ def main():
         except Exception as e:
             print("❌ 获取IP失败:", e)
 
-        renewal, days = get_info(s, h)
-        print(f"📅 当前: {renewal} / {days}天")
+        renewal, days, server_uuid = get_info(s, h)
+        print(f"📅 当前: {renewal} / {days}天 (UUID: {server_uuid[:8]}...)")
 
         if renewal >= RENEWAL_MAX:
             print("⏭️ 已满")
@@ -399,14 +401,14 @@ def main():
         count = 0
 
         while renewal < RENEWAL_MAX:
-            ok = do_renew(s, h)
+            ok = do_renew(s, h, server_uuid)
             if not ok:
                 break
 
             count += 1
             time.sleep(random.randint(3, 7))
 
-            renewal, days = get_info(s, h)
+            renewal, days, server_uuid = get_info(s, h)
             print(f"➡️ {renewal}")
 
         print(f"🎉 完成 {count} 次")
