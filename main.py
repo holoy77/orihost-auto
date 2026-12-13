@@ -15,12 +15,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from curl_cffi import requests
 
-# ===== 配置 =====
 PANEL_URL = "https://panel.orihost.com"
 SERVER_ID = "670475f5"
 SERVER_UUID = "670475f5-1206-48d3-b4ab-e86d75f5a3fd"
 RENEWAL_MAX = 21
 
+REMEMBER_COOKIE_NAME = "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d"
 REMEMBER_TOKEN = os.environ.get("ORI_COOKIE", "").strip()
 TG_BOT = os.environ.get("TG_BOT", "").strip()
 HY2_URI = os.environ.get("HY2_URI", "").strip()
@@ -32,9 +32,7 @@ SINGBOX_CONFIG_PATH = "singbox_config.json"
 TG_ID, TG_TOKEN = TG_BOT.split(",", 1) if "," in TG_BOT else (None, None)
 
 
-# ===== sing-box HY2 转发 =====
 def build_singbox_config(hy2_uri: str) -> dict:
-    """解析 hysteria2:// 或 hy2:// 链接并生成 sing-box 配置"""
     parsed = urlparse(hy2_uri)
     if parsed.scheme not in ("hy2", "hysteria2"):
         raise ValueError(f"不支持的协议: {parsed.scheme}，请提供 hysteria2:// 或 hy2:// 链接")
@@ -112,37 +110,27 @@ def build_singbox_config(hy2_uri: str) -> dict:
         outbound["down_mbps"] = int(down_mbps)
 
     return {
-        "log": {
-            "level": "warn"
-        },
+        "log": {"level": "warn"},
         "dns": {
-            "servers": [
-                {
-                    "tag": "local-dns",
-                    "type": "local"
-                }
-            ]
+            "servers": [{"tag": "local-dns", "type": "local"}]
         },
         "inbounds": [
             {
                 "type": "mixed",
                 "tag": "mixed-in",
                 "listen": LOCAL_PROXY_HOST,
-                "listen_port": LOCAL_PROXY_PORT
+                "listen_port": LOCAL_PROXY_PORT,
             }
         ],
-        "outbounds": [
-            outbound
-        ],
+        "outbounds": [outbound],
         "route": {
             "default_domain_resolver": "local-dns",
-            "final": "proxy"
-        }
+            "final": "proxy",
+        },
     }
 
 
 def start_singbox(hy2_uri: str) -> subprocess.Popen:
-    """启动 sing-box 并等待本地端口就绪"""
     config = build_singbox_config(hy2_uri)
     with open(SINGBOX_CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
@@ -171,7 +159,6 @@ def start_singbox(hy2_uri: str) -> subprocess.Popen:
 
 
 def stop_singbox(proc: subprocess.Popen | None):
-    """停止 sing-box 并清理临时配置文件"""
     if proc and proc.poll() is None:
         proc.terminate()
         try:
@@ -187,7 +174,6 @@ def stop_singbox(proc: subprocess.Popen | None):
             pass
 
 
-# ===== 工具 =====
 def send_tg(msg, proxies=None):
     if not TG_ID or not TG_TOKEN:
         return
@@ -203,6 +189,22 @@ def send_tg(msg, proxies=None):
         pass
 
 
+def apply_cookies(s, raw_cookie: str):
+    if ";" in raw_cookie or raw_cookie.startswith("remember_web_") or "pterodactyl_session=" in raw_cookie:
+        for part in raw_cookie.split(";"):
+            part = part.strip()
+            if "=" in part:
+                k, v = part.split("=", 1)
+                s.cookies.set(k.strip(), v.strip(), domain="panel.orihost.com", path="/")
+    else:
+        s.cookies.set(
+            REMEMBER_COOKIE_NAME,
+            raw_cookie,
+            domain="panel.orihost.com",
+            path="/",
+        )
+
+
 def make_session(token, proxies):
     s = requests.Session(impersonate="chrome120")
 
@@ -213,23 +215,32 @@ def make_session(token, proxies):
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     })
 
-    s.cookies.set(
-        "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d",
-        token,
-        domain="panel.orihost.com",
-    )
+    apply_cookies(s, token)
 
-    for _ in range(5):
+    for attempt in range(1, 6):
         try:
-            r = s.get(f"{PANEL_URL}/dashboard", timeout=20)
+            r = s.get(f"{PANEL_URL}/dashboard", timeout=20, allow_redirects=True)
+            if "/auth/login" in str(r.url):
+                raise RuntimeError("❌ ORI_COOKIE 已失效或格式错误（被重定向至登录页），请重新获取并更新 Secret")
+
+            if r.status_code == 403 and ("just a moment" in r.text.lower() or "cloudflare" in r.text.lower()):
+                print(f"⚠️ 第 {attempt} 次访问触发 Cloudflare 403 拦截")
+                time.sleep(2)
+                continue
+
             xsrf = s.cookies.get("XSRF-TOKEN")
             if xsrf:
                 return s, urllib.parse.unquote(xsrf)
+
+            print(f"⚠️ 第 {attempt} 次未获取到 XSRF-TOKEN (HTTP {r.status_code}, URL: {r.url})")
             time.sleep(2)
-        except Exception:
+        except RuntimeError:
+            raise
+        except Exception as e:
+            print(f"⚠️ 第 {attempt} 次请求异常: {e}")
             time.sleep(2)
 
-    raise Exception("❌ XSRF失败（请检查 HY2 节点连通性或 ORI_COOKIE 是否有效）")
+    raise Exception("❌ XSRF失败（请检查 HY2 节点是否被 Cloudflare 拦截或网络连通性）")
 
 
 def build_headers(xsrf):
@@ -243,7 +254,9 @@ def build_headers(xsrf):
 
 def refresh_xsrf(s):
     try:
-        s.get(f"{PANEL_URL}/dashboard", timeout=10)
+        r = s.get(f"{PANEL_URL}/dashboard", timeout=10, allow_redirects=True)
+        if "/auth/login" in str(r.url):
+            return None
         xsrf = s.cookies.get("XSRF-TOKEN")
         if xsrf:
             return urllib.parse.unquote(xsrf)
@@ -252,11 +265,17 @@ def refresh_xsrf(s):
     return None
 
 
-# ===== 信息 =====
 def get_info(s, h):
-    r = s.get(f"{PANEL_URL}/api/client/servers/{SERVER_ID}", headers=h)
+    r = s.get(f"{PANEL_URL}/api/client/servers/{SERVER_ID}", headers=h, timeout=20)
     if not r.ok:
-        raise Exception("获取信息失败")
+        snippet = r.text[:300].replace("\n", " ")
+        if r.status_code == 401:
+            raise Exception(f"❌ 获取信息失败 (HTTP 401 未认证，请更新 ORI_COOKIE): {snippet}")
+        if r.status_code == 403:
+            raise Exception(f"❌ 获取信息失败 (HTTP 403 无权限或被 CF 拦截): {snippet}")
+        if r.status_code == 404:
+            raise Exception(f"❌ 获取信息失败 (HTTP 404，请检查 SERVER_ID 是否正确): {snippet}")
+        raise Exception(f"❌ 获取信息失败 (HTTP {r.status_code}): {snippet}")
 
     data = r.json()["attributes"]
     renewal = data.get("renewal", 0)
@@ -272,7 +291,6 @@ def get_info(s, h):
     return renewal, days
 
 
-# ===== cooldown =====
 def check_cooldown(s, h):
     try:
         r = s.get(f"{PANEL_URL}/api/client/servers/{SERVER_UUID}/renew/cooldown", headers=h, timeout=10)
@@ -283,7 +301,6 @@ def check_cooldown(s, h):
     return 999
 
 
-# ===== 广告模拟 =====
 def visit_ad(s, url, wait):
     try:
         s.get(url, timeout=20)
@@ -295,7 +312,6 @@ def visit_ad(s, url, wait):
     time.sleep(t)
 
 
-# ===== 核心续期 =====
 def do_renew(s, h):
     try:
         cd = check_cooldown(s, h)
@@ -306,7 +322,7 @@ def do_renew(s, h):
 
         r = s.post(f"{PANEL_URL}/api/client/servers/{SERVER_UUID}/renew/begin", headers=h, timeout=20)
         if not r.ok:
-            print("❌ begin失败")
+            print(f"❌ begin失败 (HTTP {r.status_code}): {r.text[:200]}")
             return False
 
         data = r.json()
@@ -326,6 +342,7 @@ def do_renew(s, h):
                 print("✅ 成功")
                 return True
 
+            print(f"⚠️ claim返回 HTTP {r2.status_code}，尝试刷新 XSRF...")
             new_xsrf = refresh_xsrf(s)
             if new_xsrf:
                 h["X-XSRF-TOKEN"] = new_xsrf
@@ -340,7 +357,6 @@ def do_renew(s, h):
         return False
 
 
-# ===== 主 =====
 def main():
     if not REMEMBER_TOKEN:
         raise Exception("❌ 未设置 ORI_COOKIE")
@@ -399,7 +415,6 @@ def main():
         stop_singbox(singbox_proc)
 
 
-# ===== 入口 =====
 if __name__ == "__main__":
     try:
         main()
